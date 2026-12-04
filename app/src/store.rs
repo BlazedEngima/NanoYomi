@@ -7,6 +7,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use std::collections::{HashMap, HashSet};
+
+pub const NO_ID: i64 = 0;
+
 mod db;
 
 mod arc_vec {
@@ -56,7 +60,7 @@ pub struct Series {
     /// Bookmarked chapters, by url.
     #[serde(default)]
     pub bookmarks: std::collections::BTreeSet<String>,
-    /// The categories it's in, by their `order`, as Mihon's backup does.
+    /// The categories it's in, by their `id`.
     #[serde(default)]
     pub categories: Vec<i64>,
     /// Tracker entries, as Mihon's backup keeps them.
@@ -91,9 +95,13 @@ pub struct Track {
     pub private: bool,
 }
 
-/// A library shelf. Mihon's backup fields, so phones and Nano agree on them through sync.
+/// A library shelf. All fields except id are Mihon's backup fields.
+/// Id is used internally but order is sent for backup and syncing.
+/// So phones and Nano agree on them through sync.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct Category {
+    #[serde(default)]
+    pub id: i64,
     pub name: String,
     pub order: i64,
     #[serde(default)]
@@ -102,6 +110,98 @@ pub struct Category {
     pub uid: i64,
     #[serde(default)]
     pub version: i64,
+}
+
+pub(crate) fn id_of_order(cats: &[Category], order: i64) -> Option<i64> {
+    cats.iter().find(|c| c.order == order).map(|c| c.id)
+}
+
+pub(crate) fn order_of_id(cats: &[Category], id: i64) -> Option<i64> {
+    cats.iter().find(|c| c.id == id).map(|c| c.order)
+}
+
+fn new_uid() -> i64 {
+    (now_ms() ^ (std::process::id() as i64) << 20).abs()
+}
+
+/// Gives an id to every category that has none.
+/// Repeat ids get a new one.
+/// Returns true if anything changed.
+fn assign_category_ids(cats: &mut [Category]) -> bool {
+    let mut changed = false;
+    let mut seen = HashSet::new();
+    let mut next = cats.iter().map(|c| c.id).max().unwrap_or(0).max(0) + 1;
+    for c in cats.iter_mut() {
+        if c.id <= 0 || !seen.insert(c.id) {
+            c.id = next;
+            seen.insert(next);
+            next += 1;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Mark series as unsent for sync.
+fn mark_unsent(series: &mut [Series], ids: &HashSet<i64>) {
+    for s in series {
+        if !s.categories.iter().any(|c| ids.contains(c)) {
+            continue;
+        }
+        for m in [&mut s.sync, &mut s.sync1].into_iter().flatten() {
+            m.sent.categories.clear();
+        }
+    }
+}
+
+/// Migrates older libraries without ids.
+/// This translates order into ids.
+/// Ids are 1.., orders 0.., both by position.
+/// Returns true if it ran, so the caller saves.
+fn migrate_category_ids(data: &mut Data) -> bool {
+    data.categories.sort_by_cached_key(|c| (c.order, c.name.to_lowercase()));
+    let mut to_id: HashMap<i64, i64> = HashMap::new();
+    let mut moved = HashSet::new();
+    for (i, c) in data.categories.iter_mut().enumerate() {
+        let (id, order) = (i as i64 + 1, i as i64);
+        to_id.entry(c.order).or_insert(id);
+        if c.order != order {
+            moved.insert(id);
+        }
+        (c.id, c.order) = (id, order);
+    }
+    let convert = |v: &mut Vec<i64>| *v = v.iter().filter_map(|o| to_id.get(o).copied()).collect();
+    for s in &mut data.series {
+        convert(&mut s.categories);
+        for m in [&mut s.sync, &mut s.sync1].into_iter().flatten() {
+            convert(&mut m.sent.categories);
+        }
+    }
+    convert(&mut data.prefs.nsfw_categories);
+    if !moved.is_empty() {
+        data.categories_changed = true;
+        mark_unsent(&mut data.series, &moved);
+    }
+    true
+}
+
+/// Makes sure that ids present, and order is the categories vector indices.
+/// Returns true if anything changed, so the caller can save.
+fn settle_categories(data: &mut Data) -> bool {
+    let assigned = assign_category_ids(&mut data.categories);
+    data.categories.sort_by_cached_key(|c| c.order);
+    let mut moved = HashSet::new();
+    for (i, c) in data.categories.iter_mut().enumerate() {
+        if c.order != i as i64 {
+            c.order = i as i64;
+            moved.insert(c.id);
+        }
+    }
+    if !moved.is_empty() {
+        data.categories_changed = true;
+        mark_unsent(&mut data.series, &moved);
+    }
+    assigned || !moved.is_empty()
 }
 
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
@@ -372,7 +472,7 @@ pub struct Prefs {
     /// Same, for sources in extensions that mix 18+ content in with the rest.
     #[serde(default)]
     pub mixed_sources: Vec<String>,
-    /// Categories marked NSFW, by their `order`.
+    /// Categories marked NSFW, by their `id`.
     #[serde(default)]
     pub nsfw_categories: Vec<i64>,
 }
@@ -596,6 +696,8 @@ impl Store {
         if db_path.exists() {
             Self::keep_a_backup(&db_path);
         }
+        let migrated = migrate_category_ids(&mut data);
+        let settled = settle_categories(&mut data);
         for s in &mut data.series {
             s.migrate_read_marks();
         }
@@ -605,7 +707,7 @@ impl Store {
             db: Arc::new(Mutex::new(db)),
             data,
             saving: false,
-            dirty: false,
+            dirty: migrated || settled,
             sync_status: SyncStatus::Idle,
             track_error: None,
             update: None,
@@ -636,10 +738,32 @@ impl Store {
             || (p.nsfw.get(area) && s.categories.iter().any(|c| p.nsfw_categories.contains(c)))
     }
 
+    /// Saves what `load` had to fix (when order -> id migration occurs),
+    /// so ids are only ever generated once.
+    pub fn save_if_pending(&mut self, cx: &mut Context<Self>) {
+        if self.dirty {
+            self.save_soon(cx);
+        }
+    }
+
+    /// Settles ids and orders after a merge, and saves if that changed anything.
+    pub fn settle(&mut self, cx: &mut Context<Self>) {
+        if settle_categories(&mut self.data) {
+            self.save_soon(cx);
+            cx.notify();
+        }
+    }
+
     /// Whether the category's tab is left off the Library page.
-    pub fn hides_category(&self, order: i64) -> bool {
+    pub fn hides_category(&self, id: i64) -> bool {
         let p = &self.data.prefs;
-        p.nsfw.get(Area::Library) && p.nsfw_categories.contains(&order)
+        p.nsfw.get(Area::Library) && p.nsfw_categories.contains(&id)
+    }
+
+    /// Never reuses an id that something still points at.
+    fn next_category_id(&self) -> i64 {
+        let live = self.data.categories.iter().map(|c| c.id);
+        live.max().map_or(1, |m| m.max(0) + 1)
     }
 
     pub fn library(&self) -> Vec<&Series> {
@@ -866,85 +990,118 @@ impl Store {
         if name.is_empty() || self.data.categories.iter().any(|c| c.name.eq_ignore_ascii_case(name)) {
             return;
         }
-        let order = self.data.categories.iter().map(|c| c.order).max().map_or(1, |o| o + 1);
+        let order = self.data.categories.len() as i64;
+        let id = self.next_category_id();
         // Mihon gives each category a random uid for sync to match on.
-        let uid = (now_ms() ^ (std::process::id() as i64) << 20).abs();
-        self.data.categories.push(Category { name: name.into(), order, flags: 0, uid, version: 1 });
+        let uid = new_uid();
+        self.data.categories.push(Category { id, name: name.into(), order, flags: 0, uid, version: 1 });
         self.data.categories_changed = true;
         self.save_soon(cx);
         cx.notify();
     }
 
-    pub fn remove_category(&mut self, order: i64, cx: &mut Context<Self>) {
-        self.drop_category(order);
+    pub fn remove_category(&mut self, id: i64, cx: &mut Context<Self>) {
+        self.drop_category(id);
         self.save_soon(cx);
         cx.notify();
     }
 
-    fn drop_category(&mut self, order: i64) {
-        if let Some(c) = self.data.categories.iter().find(|c| c.order == order) {
+    fn drop_category(&mut self, id: i64) {
+        if let Some(c) = self.data.categories.iter().find(|c| c.id == id) {
             self.data.deleted_categories.push(c.name.to_lowercase());
         }
-        self.data.categories.retain(|c| c.order != order);
+        self.data.categories.retain(|c| c.id != id);
         for s in &mut self.data.series {
-            s.categories.retain(|o| *o != order);
+            s.categories.retain(|c| *c != id);
         }
         // A new category can reuse the number, so it must not inherit the NSFW mark.
-        self.data.prefs.nsfw_categories.retain(|o| *o != order);
+        self.data.prefs.nsfw_categories.retain(|c| *c != id);
         self.data.categories_changed = true;
+        settle_categories(&mut self.data);
     }
 
-    fn renumber(&mut self, i: usize, to: i64) {
-        let from = self.data.categories[i].order;
-        self.data.categories[i].order = to;
-        for s in &mut self.data.series {
-            for o in s.categories.iter_mut().filter(|o| **o == from) {
-                *o = to;
+    /// Moves a category to position `to`.
+    /// Only orders change, never a series.
+    /// Returns false when nothing moved.
+    fn reorder(&mut self, id: i64, to: usize) -> bool {
+        let mut list = self.categories();
+        let Some(from) = list.iter().position(|c| c.id == id) else { return false };
+        let to = to.min(list.len() - 1);
+        if from == to {
+            return false;
+        }
+        let item = list.remove(from);
+        list.insert(to, item);
+        let mut moved = HashSet::new();
+        for (i, c) in list.iter_mut().enumerate() {
+            if c.order != i as i64 {
+                c.order = i as i64;
+                moved.insert(c.id);
             }
         }
+        self.data.categories = list;
         self.data.categories_changed = true;
+        mark_unsent(&mut self.data.series, &moved);
+        true
+    }
+
+    pub fn move_category(&mut self, id: i64, to: usize, cx: &mut Context<Self>) {
+        if self.reorder(id, to) {
+            self.save_soon(cx);
+            cx.notify();
+        }
     }
 
     pub(crate) fn categories_changed(&self) -> bool {
         self.data.categories_changed
     }
 
-    /// Takes the server's categories, matched by name. Its order numbers win, since series point at them.
-    pub(crate) fn take_categories(&mut self, server: Vec<Category>, sent: bool) {
+    /// Takes the server's categories, matched by name.
+    /// Our ids stay, since series point at them.
+    /// Returns the list as the server numbers it, for translating the series that came with it.
+    /// The caller then calls `settle`.
+    pub(crate) fn take_categories(&mut self, server: Vec<Category>, sent: bool) -> Vec<Category> {
+        let mut from_server = HashSet::new();
         for c in server {
             if self.data.deleted_categories.contains(&c.name.to_lowercase()) {
                 continue;
             }
-            // Another local category on that number moves out of the way first, taking its series along.
-            if let Some(i) = self.data.categories.iter().position(|l| l.order == c.order && !l.name.eq_ignore_ascii_case(&c.name)) {
-                let free = self.data.categories.iter().map(|l| l.order).max().unwrap_or(0).max(c.order) + 1;
-                self.renumber(i, free);
-            }
-            match self.data.categories.iter_mut().find(|l| l.name.eq_ignore_ascii_case(&c.name)) {
-                Some(local) if local.order != c.order => {
-                    let old = local.order;
-                    *local = c.clone();
-                    for s in &mut self.data.series {
-                        for o in s.categories.iter_mut().filter(|o| **o == old) {
-                            *o = c.order;
-                        }
-                    }
+            let pos = match self.data.categories.iter().position(|l| l.name.eq_ignore_ascii_case(&c.name)) {
+                Some(i) => {
+                    let (id, old_uid) = (self.data.categories[i].id, self.data.categories[i].uid);
+                    // A plain Mihon backup carries no uid, so keep ours.
+                    let uid = if c.uid != 0 { c.uid } else { old_uid };
+                    self.data.categories[i] = Category { id, uid, ..c };
+                    id
                 }
-                Some(local) => *local = c,
-                None => self.data.categories.push(c),
-            }
+                None => {
+                    let id = self.next_category_id();
+                    let uid = if c.uid != 0 { c.uid } else { new_uid() };
+                    self.data.categories.push(Category { id, uid, ..c });
+                    id
+                }
+            };
+            from_server.insert(pos);
         }
+
         if sent {
             self.data.categories_changed = false;
         }
+
+        // Ours first, theirs last, so the server's numbers win a tie.
+        let (theirs, ours): (Vec<Category>, Vec<Category>) = self.data.categories.iter().cloned().partition(|c| from_server.contains(&c.id));
+
+        ours.into_iter().chain(theirs).collect()
     }
 
-    /// Categories from a backup file, sent on the next sync.
-    pub(crate) fn restore_categories(&mut self, categories: Vec<Category>) {
-        if !categories.is_empty() {
-            self.take_categories(categories, false);
-            self.data.categories_changed = true;
+    /// Categories from a backup file, sent on the next sync. Returns the numbering the backup's series use.
+    pub(crate) fn restore_categories(&mut self, categories: Vec<Category>) -> Vec<Category> {
+        if categories.is_empty() {
+            return self.categories();
         }
+        let from_backuup = self.take_categories(categories, false);
+        self.data.categories_changed = true;
+        from_backuup
     }
 
     pub fn login(&self, tracker: i64) -> Option<&crate::track::Login> {
@@ -1222,6 +1379,10 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn cat(id: i64, name: &str, order: i64) -> Category {
+        Category { id, name: name.into(), order, flags: 0, uid: 100 + id, version: 1 }
+    }
+
     #[test]
     fn relative_times() {
         let now = 1_763_337_600_000;
@@ -1264,47 +1425,127 @@ mod tests {
     }
 
     #[test]
-    fn server_categories_take_over_their_numbers() {
+    fn server_orders_apply_but_ids_and_series_stay_put() {
         let mut store = Store::load(std::env::temp_dir().join("nano-no-such-library.json"));
-        let cat = |name: &str, order: i64| Category { name: name.into(), order, flags: 0, uid: order, version: 1 };
-        store.data.categories = vec![cat("Reading", 1), cat("Plan", 2)];
+        store.data.categories = vec![cat(1, "Reading", 0), cat(2, "Plan", 1)];
         let mut s = Series::new("1".into(), "S".into(), json!({ "url": "/m" }));
         s.categories = vec![2]; // in Plan
         store.data.series.push(s);
-        // The phone has Reading at 2 and a new Done at 3.
-        store.take_categories(vec![cat("reading", 2), cat("Done", 3)], false);
-        let by = |n: &str| store.data.categories.iter().find(|c| c.name.eq_ignore_ascii_case(n)).map(|c| c.order);
-        assert_eq!(by("Reading"), Some(2));
-        let plan = by("Plan").unwrap();
-        assert!(plan != 2 && plan != 3, "Plan moved out of the way");
-        assert_eq!(store.data.series[0].categories, [plan], "its series moved with it");
-        assert_eq!(by("Done"), Some(3));
-        assert!(store.categories_changed(), "the move gets sent");
+        // The phone has Reading at 1 and a new Done at 2. It sends no local ids.
+        let server_categories = store.take_categories(vec![Category { id: NO_ID, ..cat(0, "reading", 1) }, Category { id: NO_ID, ..cat(0, "Done", 2) }], false);
+        assert_eq!(id_of_order(&server_categories, 1), Some(1), "on the server, 1 is the phone's Reading, not our Plan");
+        settle_categories(&mut store.data);
+        let by = |n: &str| store.data.categories.iter().find(|c| c.name.eq_ignore_ascii_case(n)).cloned().unwrap();
+        assert_eq!((by("Reading").id, by("Reading").order), (1, 1));
+        assert_eq!((by("Done").id, by("Done").order), (3, 2));
+        assert_eq!((by("Plan").id, by("Plan").order), (2, 0), "Plan keeps its id and steps off the tied number");
+        assert_eq!(store.data.series[0].categories, [2], "no series was touched");
+        assert!(store.categories_changed(), "Plan's move gets sent");
+    }
+
+    #[test]
+    fn a_server_without_uids_does_not_wipe_ours() {
+        let mut store = Store::load(std::env::temp_dir().join("nano-no-such-library.json"));
+        store.data.categories = vec![cat(1, "Reading", 0)];
+        store.take_categories(vec![Category { id: NO_ID, uid: 0, ..cat(0, "Reading", 0) }, Category { id: NO_ID, uid: 0, ..cat(0, "New", 1) }], false);
+        assert_eq!(store.data.categories[0].uid, 101);
+        assert!(store.data.categories[1].uid != 0, "a new category gets a uid of its own");
+    }
+
+    #[test]
+    fn an_old_library_gets_ids_from_1_orders_from_0_and_its_series_follow() {
+        // Nano used to start at 1 and keep gaps.
+        let mut s = Series::new("1".into(), "S".into(), json!({ "url": "/m" }));
+        s.categories = vec![3]; // B, by the old order
+        s.sync = Some(crate::sync::Meta { sent: crate::sync::Snapshot { categories: vec![3], ..Default::default() } });
+        let mut data = Data {
+            categories: vec![cat(0, "A", 1), cat(0, "B", 3), cat(0, "C", 4)],
+            series: vec![s],
+            ..Default::default()
+        };
+        assert!(migrate_category_ids(&mut data));
+        let got: Vec<(i64, &str, i64)> = data.categories.iter().map(|c| (c.id, c.name.as_str(), c.order)).collect();
+        assert_eq!(got, [(1, "A", 0), (2, "B", 1), (3, "C", 2)]);
+        assert_eq!(data.series[0].categories, [2], "still in B");
+        assert!(crate::sync::unsent(&data.series[0]), "B's wire number changed, so the series goes up again");
+        assert!(data.categories_changed);
+        assert!(!migrate_category_ids(&mut data), "it runs once");
+        assert!(!settle_categories(&mut data), "and the result is already settled");
+    }
+
+    #[test]
+    fn an_old_library_that_already_counted_from_0_keeps_its_wire_numbers() {
+        let mut s = Series::new("1".into(), "S".into(), json!({ "url": "/m" }));
+        s.categories = vec![1]; // B
+        s.sync = Some(crate::sync::Meta { sent: crate::sync::Snapshot { categories: vec![1], ..Default::default() } });
+        let mut data = Data { categories: vec![cat(0, "A", 0), cat(0, "B", 1)], series: vec![s], ..Default::default() };
+        migrate_category_ids(&mut data);
+        assert_eq!(data.series[0].categories, [2]);
+        assert!(!crate::sync::unsent(&data.series[0]), "nothing the server holds went stale");
+        assert!(!data.categories_changed);
+    }
+
+    #[test]
+    fn missing_and_repeated_ids_are_filled_in() {
+        let mut cats = vec![cat(0, "A", 0), cat(5, "B", 1), cat(5, "C", 2)];
+        assert!(assign_category_ids(&mut cats));
+        assert_eq!(cats.iter().map(|c| c.id).collect::<Vec<_>>(), [6, 5, 7]);
+    }
+
+    #[test]
+    fn reordering_changes_orders_and_never_a_series() {
+        let mut store = Store::load(std::env::temp_dir().join("nano-no-such-library.json"));
+        store.data.categories = vec![cat(1, "A", 0), cat(2, "B", 1), cat(3, "C", 2)];
+        let mut s = Series::new("1".into(), "S".into(), json!({ "url": "/m" }));
+        s.categories = vec![1, 3];
+        s.sync = Some(crate::sync::Meta { sent: crate::sync::Snapshot { categories: vec![1, 3], ..Default::default() } });
+        store.data.series.push(s);
+        store.data.categories_changed = false;
+        assert!(!crate::sync::unsent(&store.data.series[0]));
+
+        assert!(store.reorder(3, 0)); // C to the front
+        assert_eq!(store.categories().iter().map(|c| (c.id, c.order)).collect::<Vec<_>>(), [(3, 0), (1, 1), (2, 2)]);
+        assert_eq!(store.data.series[0].categories, [1, 3], "no series was rewritten");
+        assert!(store.categories_changed());
+        assert!(crate::sync::unsent(&store.data.series[0]), "its wire numbers changed, so it is resent");
+
+        assert!(!store.reorder(3, 0), "already there");
+        assert!(!store.reorder(99, 0), "unknown id");
+        assert!(store.reorder(3, 99), "past the end clamps to the last place");
+        assert_eq!(store.categories().last().map(|c| c.id), Some(3));
+    }
+
+    #[test]
+    fn deleting_a_category_closes_the_gap_and_cleans_references() {
+        let mut store = Store::load(std::env::temp_dir().join("nano-no-such-library.json"));
+        store.data.categories = vec![cat(1, "A", 0), cat(2, "B", 1), cat(3, "C", 2)];
+        let mut s = Series::new("1".into(), "S".into(), json!({ "url": "/m" }));
+        s.categories = vec![2, 3];
+        store.data.series.push(s);
+        store.drop_category(2);
+        assert_eq!(store.data.series[0].categories, [3]);
+        assert_eq!(store.categories().iter().map(|c| (c.id, c.order)).collect::<Vec<_>>(), [(1, 0), (3, 1)]);
     }
 
     #[test]
     fn deleting_a_category_clears_its_nsfw_mark() {
         let mut store = Store::load(std::env::temp_dir().join("nano-no-such-library.json"));
-        let cat = |name: &str, order: i64| Category {
+        let cat = |id: i64, name: &str, order: i64| Category {
+            id,
             name: name.into(),
             order,
             flags: 0,
             uid: order,
             version: 1,
         };
-        store.data.categories = vec![cat("Reading", 1), cat("Spicy", 2)];
+        store.data.categories = vec![cat(1, "Reading", 0), cat(2, "Spicy", 1)];
         store.data.prefs.nsfw_categories = vec![2];
         store.drop_category(2);
         assert!(store.data.prefs.nsfw_categories.is_empty());
-        // The next category gets number 2 again and starts unmarked.
-        let order = store
-            .data
-            .categories
-            .iter()
-            .map(|c| c.order)
-            .max()
-            .map_or(1, |o| o + 1);
-        assert!(!store.data.prefs.nsfw_categories.contains(&order));
+
+        // A new category may reuse the number, and starts unmarked.
+        let next = store.next_category_id();
+        assert!(!store.data.prefs.nsfw_categories.contains(&next));
     }
 
     #[test]

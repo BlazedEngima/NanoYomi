@@ -573,6 +573,7 @@ impl Root {
     fn new(host: Arc<Host>, data_dir: PathBuf, store: Store, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let cache = cx.new(|_| ImageCache::new(images::BUDGET_BYTES));
         let store = cx.new(|_| store);
+        store.update(cx, |s, cx| s.save_if_pending(cx));
         sync::run(store.clone(), cx);
         set_zoom(store.read(cx).zoom());
         downloads::apply(&store.read(cx).prefs().download_dir, store.read(cx).prefs().download_format);

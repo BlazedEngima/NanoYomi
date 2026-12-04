@@ -1,6 +1,6 @@
 //! SyncYomi sync. Nano only changes its own fields, so everything else on the server survives.
 
-use crate::store::{Progress, Series, Store, Track, now_ms};
+use crate::store::{Category, Progress, Series, Store, Track, id_of_order, now_ms, order_of_id};
 use gpui::{App, Entity};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -384,12 +384,12 @@ fn new_chapter(c: &Value, order: usize) -> Msg {
 }
 
 /// The series to send, and the server's copy as it will be after.
-fn outgoing(s: &Series, raw: Option<Raw>, now: i64) -> (Msg, Raw) {
-    outgoing_since(s, s.sync.as_ref().map(|m| &m.sent), raw, now)
+fn outgoing(s: &Series, raw: Option<Raw>, now: i64, cats: &[Category]) -> (Msg, Raw) {
+    outgoing_since(s, s.sync.as_ref().map(|m| &m.sent), raw, now, cats)
 }
 
 /// `old` is what the server file last had.
-fn outgoing_since(s: &Series, old: Option<&Snapshot>, raw: Option<Raw>, now: i64) -> (Msg, Raw) {
+fn outgoing_since(s: &Series, old: Option<&Snapshot>, raw: Option<Raw>, now: i64, cats: &[Category]) -> (Msg, Raw) {
     let secs = now / 1000;
     let mut raw = raw.unwrap_or_else(|| Raw { manga: new_manga(s), chapters: HashMap::new() });
     if old.is_none_or(|o| o.in_library != s.in_library) {
@@ -404,8 +404,10 @@ fn outgoing_since(s: &Series, old: Option<&Snapshot>, raw: Option<Raw>, now: i64
     if old.is_none_or(|o| o.categories != s.categories) {
         let m = &mut raw.manga;
         *m = m.without(&[M_CATEGORIES]);
-        for o in &s.categories {
-            m.0.push((M_CATEGORIES, Val::Varint(*o as u64)));
+        for &id in &s.categories {
+            if let Some(order) = order_of_id(cats, id) {
+                m.0.push((M_CATEGORIES, Val::Varint(order as u64)));
+            }
         }
         m.set_int(M_VERSION, m.int(M_VERSION) + 1);
         m.set_int(M_MODIFIED, secs);
@@ -535,8 +537,9 @@ fn incoming(
     raw: Option<Raw>,
     source_names: &HashMap<String, String>,
     history: bool,
+    cats: &[Category],
 ) -> Option<(usize, Raw)> {
-    incoming_from(series, m, raw, source_names, history, false)
+    incoming_from(series, m, raw, source_names, history, false, cats)
 }
 
 /// `v1` skips categories and trackers, which only the new protocol carries.
@@ -547,6 +550,7 @@ fn incoming_from(
     source_names: &HashMap<String, String>,
     history: bool,
     v1: bool,
+    cats: &[Category],
 ) -> Option<(usize, Raw)> {
     let source = (m.int(M_SOURCE) as u64).to_string();
     let url = m.str(M_URL);
@@ -636,7 +640,10 @@ fn incoming_from(
         }
     }
     if !v1 {
-        s.categories = m.ints(M_CATEGORIES);
+        s.categories = m.ints(M_CATEGORIES)
+            .into_iter()
+            .filter_map(|o| id_of_order(cats, o))
+            .collect();
         s.tracks = m.all(M_TRACKING).filter_map(Msg::parse).map(|e| track_of(&e)).filter(|t| crate::track::TRACKERS.contains(&t.tracker) && t.media_id != 0).collect();
     }
     let meta = if v1 { &mut s.sync1 } else { &mut s.sync }.get_or_insert_with(Meta::default);
@@ -660,7 +667,7 @@ fn reply_from(backup: &Msg, cursor: i64, full_requested: bool) -> Reply {
     let categories = backup
         .all(B_CATEGORIES)
         .filter_map(Msg::parse)
-        .map(|c| crate::store::Category { name: c.str(CAT_NAME), order: c.int(CAT_ORDER), flags: c.int(CAT_FLAGS), uid: c.int(CAT_UID), version: c.int(CAT_VERSION) })
+        .map(|c| crate::store::Category { id: crate::store::NO_ID, name: c.str(CAT_NAME), order: c.int(CAT_ORDER), flags: c.int(CAT_FLAGS), uid: c.int(CAT_UID), version: c.int(CAT_VERSION) })
         .filter(|c| !c.name.is_empty())
         .collect();
     Reply { mangas, categories, sources, cursor, full_requested }
@@ -905,9 +912,14 @@ fn category_msg(c: &crate::store::Category, version: i64) -> Msg {
 
 /// One series as Mihon backs it up, with every chapter's read, bookmark and page.
 /// Starts from the synced copy when there is one, so fields from the phone survive.
-fn backup_manga(s: &Series, raw: Option<Raw>) -> Msg {
+fn backup_manga(s: &Series, raw: Option<Raw>, cats: &[Category]) -> Msg {
     let Raw { manga, chapters } = raw.unwrap_or_else(|| Raw { manga: new_manga(s), chapters: HashMap::new() });
     let mut m = manga.without(&[M_CATEGORIES, M_CHAPTERS, M_HISTORY]);
+    for &id in &s.categories {
+        if let Some(order) = order_of_id(cats, id) {
+            m.0.push((M_CATEGORIES, Val::Varint(order as u64)));
+        }
+    }
     m.set_int(M_FAVORITE, s.in_library as i64);
     if s.added_at > 0 {
         m.set_int(M_ADDED, s.added_at);
@@ -949,6 +961,7 @@ fn restore_series(
     series: &mut Vec<Series>,
     mangas: &[Msg],
     sources: &HashMap<String, String>,
+    cats: &[Category],
 ) -> usize {
     let mut taken = 0;
     for m in mangas {
@@ -957,7 +970,7 @@ fn restore_series(
             .iter()
             .find(|s| s.source == source && s.url() == url)
             .cloned();
-        if let Some((ix, _)) = incoming(series, m, None, sources, true) {
+        if let Some((ix, _)) = incoming(series, m, None, sources, true, cats) {
             let s = &mut series[ix];
             if let Some(old) = before {
                 s.in_library |= old.in_library;
@@ -987,9 +1000,10 @@ impl Store {
         let mut body = Msg::default();
         let mut sources = HashMap::new();
         let mut count = 0;
+        let cats = self.categories();
         for s in self.all_series().iter().filter(|s| !s.url().is_empty() && (s.in_library || s.progress.is_some())) {
             let raw = s.sync.as_ref().and_then(|_| Raw::load(&dir, &s.source, s.url()));
-            body.push(B_MANGA, &backup_manga(s, raw));
+            body.push(B_MANGA, &backup_manga(s, raw, &cats));
             sources.insert(s.source.clone(), s.source_name.clone());
             count += 1;
         }
@@ -1011,11 +1025,12 @@ impl Store {
         if reply.mangas.is_empty() {
             return Err("That backup has no series in it".into());
         }
-        self.restore_categories(reply.categories.clone());
+        let cats = self.restore_categories(reply.categories.clone());
         let mut taken = 0;
         self.edit_series(cx, |series| {
-            taken = restore_series(series, &reply.mangas, &reply.sources)
+            taken = restore_series(series, &reply.mangas, &reply.sources, &cats)
         });
+        self.settle(cx);
         Ok(taken)
     }
 }
@@ -1028,7 +1043,7 @@ pub struct Sent {
 }
 
 /// The old file with our changes laid into it.
-fn v1_merge(series: &[Series], remote: &Msg, now: i64) -> (Msg, Vec<Sent>) {
+fn v1_merge(series: &[Series], remote: &Msg, now: i64, cats: &[Category]) -> (Msg, Vec<Sent>) {
     let mut body = remote.clone();
     let mut sent = vec![];
     let mut sources: HashMap<String, String> = HashMap::new();
@@ -1045,7 +1060,7 @@ fn v1_merge(series: &[Series], remote: &Msg, now: i64) -> (Msg, Vec<Sent>) {
             raw.update(m);
             raw
         });
-        let (out, raw) = outgoing_since(s, s.sync1.as_ref().map(|m| &m.sent), raw, now);
+        let (out, raw) = outgoing_since(s, s.sync1.as_ref().map(|m| &m.sent), raw, now, cats);
         // Their chapters and history stay, ours replace or join them.
         let mut full = raw.manga.clone();
         let mut seen = std::collections::HashSet::new();
@@ -1094,9 +1109,10 @@ impl Store {
         let mut body = Msg::default();
         let mut sent = vec![];
         let mut sources: HashMap<String, String> = HashMap::new();
+        let cats = self.categories();
         for s in self.all_series().iter().filter(|s| dirty(s)) {
             let raw = s.sync.as_ref().and_then(|_| Raw::load(&dir, &s.source, s.url()));
-            let (m, raw) = outgoing(s, raw, now);
+            let (m, raw) = outgoing(s, raw, now, &cats);
             body.push(B_MANGA, &m);
             sources.insert(s.source.clone(), s.source_name.clone());
             sent.push(Sent { source: s.source.clone(), url: s.url().to_string(), snapshot: Snapshot::of(s), raw });
@@ -1116,7 +1132,7 @@ impl Store {
     }
 
     fn v1_outgoing(&self, remote: &Msg) -> (Msg, Vec<Sent>) {
-        v1_merge(self.all_series(), remote, now_ms())
+        v1_merge(self.all_series(), remote, now_ms(), &self.categories())
     }
 
     fn mark_synced_v1(&mut self, sent: Vec<Sent>, cx: &mut gpui::Context<Self>) {
@@ -1131,9 +1147,10 @@ impl Store {
 
     fn apply_v1(&mut self, reply: &Reply, cx: &mut gpui::Context<Self>) -> usize {
         let mut taken = 0;
+        let cats = self.categories();
         self.edit_series(cx, |series| {
             for m in &reply.mangas {
-                if incoming_from(series, m, None, &reply.sources, false, true).is_some() {
+                if incoming_from(series, m, None, &reply.sources, false, true, &cats).is_some() {
                     taken += 1;
                 }
             }
@@ -1157,6 +1174,7 @@ impl Store {
 
     fn apply_sync(&mut self, reply: &Reply, cursor: i64, cx: &mut gpui::Context<Self>) -> usize {
         self.take_categories(reply.categories.clone(), false);
+        let cats = self.take_categories(reply.categories.clone(), false);
         let dir = self.sync_dir();
         let mut taken = 0;
         self.edit_series(cx, |series| {
@@ -1164,12 +1182,13 @@ impl Store {
                 let (source, url) = ((m.int(M_SOURCE) as u64).to_string(), m.str(M_URL));
                 let known = series.iter().any(|s| s.source == source && s.url() == url);
                 let raw = if known { Raw::load(&dir, &source, &url) } else { None };
-                if let Some((_, raw)) = incoming(series, m, raw, &reply.sources, false) {
+                if let Some((_, raw)) = incoming(series, m, raw, &reply.sources, false, &cats) {
                     raw.save(&dir, &source, &url);
                     taken += 1;
                 }
             }
         });
+        self.settle(cx);
         self.set_sync_cursor(cursor, cx);
         taken
     }
@@ -1178,6 +1197,10 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ident() -> Vec<Category> {
+        (0..10).map(|n| Category { id: n, name: format!("c{n}"), order: n, flags: 0, uid: n, version: 1 }).collect()
+    }
 
     fn series() -> Series {
         let mut s = Series::new("7537715367149829912".into(), "Comix".into(), json!({ "url": "/m", "title": "T" }));
@@ -1221,7 +1244,7 @@ mod tests {
         m.push(M_HISTORY, &h);
 
         let mut list = vec![];
-        let (_, raw) = incoming(&mut list, &m, None, &HashMap::new(), false).unwrap();
+        let (_, raw) = incoming(&mut list, &m, None, &HashMap::new(), false, &ident()).unwrap();
         let s = &mut list[0];
         assert!(s.in_library);
         assert_eq!(s.progress.as_ref().map(|p| (p.chapter_url.as_str(), p.page)), Some(("/c1", 3)));
@@ -1232,7 +1255,7 @@ mod tests {
         s.mark(&["/c1".into()], true);
         s.progress = Some(Progress { chapter_url: "/c2".into(), chapter_name: "Ch.2".into(), page: 1, pages: 10, at: 4000 });
         assert!(dirty(s));
-        let (out, _) = outgoing(s, Some(raw), 5000);
+        let (out, _) = outgoing(s, Some(raw), 5000, &ident());
         assert_eq!(out.int(M_VERSION), 9, "the series itself didn't change");
         assert!(out.all(18).next().is_some(), "tracker kept");
         let chs: Vec<Msg> = out.all(M_CHAPTERS).filter_map(Msg::parse).collect();
@@ -1255,14 +1278,14 @@ mod tests {
         m.push(M_HISTORY, &h);
 
         let mut list = vec![];
-        incoming(&mut list, &m, None, &HashMap::new(), false).unwrap();
+        incoming(&mut list, &m, None, &HashMap::new(), false, &ident()).unwrap();
         assert!(list[0].progress.is_some());
 
         crate::store::clear_progress_for(&mut list, "7537715367149829912", "/m", 2000);
         assert!(list[0].progress.is_none());
 
         // Older server history does not resurrect cleared progress.
-        incoming(&mut list, &m, None, &HashMap::new(), false).unwrap();
+        incoming(&mut list, &m, None, &HashMap::new(), false, &ident()).unwrap();
         assert!(list[0].progress.is_none());
 
         // Newer progress after the clear comes in normally.
@@ -1271,7 +1294,7 @@ mod tests {
         newer_h.set_int(H_READ_AT, 3000);
         let mut newer_m = new_manga(&series());
         newer_m.push(M_HISTORY, &newer_h);
-        incoming(&mut list, &newer_m, None, &HashMap::new(), false).unwrap();
+        incoming(&mut list, &newer_m, None, &HashMap::new(), false, &ident()).unwrap();
         assert_eq!(
             list[0].progress.as_ref().map(|p| p.chapter_url.as_str()),
             Some("/c2")
@@ -1287,12 +1310,12 @@ mod tests {
         m.push(M_HISTORY, &h);
 
         let mut list = vec![];
-        incoming(&mut list, &m, None, &HashMap::new(), false).unwrap();
+        incoming(&mut list, &m, None, &HashMap::new(), false, &ident()).unwrap();
         let cleared =
             crate::store::clear_progress_for(&mut list, "7537715367149829912", "/m", 2000).unwrap();
 
         // Sync runs while cleared: old server progress stays blocked.
-        incoming(&mut list, &m, None, &HashMap::new(), false).unwrap();
+        incoming(&mut list, &m, None, &HashMap::new(), false, &ident()).unwrap();
         assert!(list[0].progress.is_none());
         assert_eq!(list[0].history_cleared_at, 2000);
 
@@ -1313,7 +1336,7 @@ mod tests {
         mid_h.set_int(H_READ_AT, 1500);
         let mut mid_m = new_manga(&series());
         mid_m.push(M_HISTORY, &mid_h);
-        incoming(&mut list, &mid_m, None, &HashMap::new(), false).unwrap();
+        incoming(&mut list, &mid_m, None, &HashMap::new(), false, &ident()).unwrap();
         assert_eq!(
             list[0]
                 .progress
@@ -1340,7 +1363,7 @@ mod tests {
         m.push(M_TRACKING, &mal);
         m.push(M_TRACKING, &shiki);
         let mut list = vec![];
-        let (_, raw) = incoming(&mut list, &m, None, &HashMap::new(), false).unwrap();
+        let (_, raw) = incoming(&mut list, &m, None, &HashMap::new(), false, &ident()).unwrap();
         let s = &mut list[0];
         assert_eq!(s.tracks.len(), 1, "only the trackers Nano handles");
         assert_eq!((s.tracks[0].media_id, s.tracks[0].last_read), (2, 4.));
@@ -1348,7 +1371,7 @@ mod tests {
 
         s.tracks[0].last_read = 6.;
         s.tracks.push(Track { tracker: 2, media_id: 30, status: 5, ..Track::default() });
-        let (out, _) = outgoing(s, Some(raw), 5000);
+        let (out, _) = outgoing(s, Some(raw), 5000, &ident());
         assert_eq!(out.int(M_VERSION), 4);
         let sent: Vec<Msg> = out.all(M_TRACKING).filter_map(Msg::parse).collect();
         let by = |id: i64| sent.iter().find(|e| e.int(T_SYNC_ID) == id).cloned().unwrap();
@@ -1373,7 +1396,7 @@ mod tests {
         let mut list = vec![series()];
         list[0].in_library = true;
         list[0].progress = Some(Progress { chapter_url: "/c1".into(), chapter_name: "".into(), page: 0, pages: 5, at: 1 });
-        let (_, raw) = incoming(&mut list, &m, None, &HashMap::new(), false).unwrap();
+        let (_, raw) = incoming(&mut list, &m, None, &HashMap::new(), false, &ident()).unwrap();
         let s = &mut list[0];
         assert_eq!(s.marks.get("/c3"), Some(&true), "read on the phone, so read here too");
         assert!(s.bookmarks.contains("/c2"));
@@ -1383,7 +1406,7 @@ mod tests {
         s.mark(&["/c0".into()], true);
         s.toggle_bookmark("/c0");
         s.toggle_bookmark("/c2");
-        let (out, _) = outgoing(s, Some(raw), 9000);
+        let (out, _) = outgoing(s, Some(raw), 9000, &ident());
         let chs: Vec<Msg> = out.all(M_CHAPTERS).filter_map(Msg::parse).collect();
         let by = |u: &str| chs.iter().find(|c| c.str(C_URL) == u).cloned();
         assert_eq!(by("/c3").map(|c| (c.bool(C_READ), c.int(C_VERSION))), Some((Some(false), 1)));
@@ -1401,13 +1424,13 @@ mod tests {
         assert_eq!(m.ints(M_CATEGORIES), [2, 5, 7]);
 
         let mut list = vec![];
-        let (_, raw) = incoming(&mut list, &m, None, &HashMap::new(), false).unwrap();
+        let (_, raw) = incoming(&mut list, &m, None, &HashMap::new(), false, &ident()).unwrap();
         let s = &mut list[0];
         assert_eq!(s.categories, [2, 5, 7]);
         assert!(!dirty(s));
         s.categories = vec![3];
         assert!(dirty(s));
-        let (out, _) = outgoing(s, Some(raw), 1000);
+        let (out, _) = outgoing(s, Some(raw), 1000, &ident());
         assert_eq!(out.ints(M_CATEGORIES), [3]);
         assert!(out.0.iter().all(|(k, v)| *k != M_CATEGORIES || matches!(v, Val::Varint(_))), "Mihon's unpacked form");
     }
@@ -1422,7 +1445,7 @@ mod tests {
         s.mark(&["/c0".into()], true);
         s.bookmarks.insert("/c3".into());
         s.tracks.push(Track { tracker: 2, media_id: 30, status: 1, ..Track::default() });
-        let m = backup_manga(&s, None);
+        let m = backup_manga(&s, None, &ident());
         let chs: Vec<Msg> = m.all(M_CHAPTERS).filter_map(Msg::parse).collect();
         assert_eq!(chs.len(), 4, "unread chapters too, as Mihon expects");
         let by = |u: &str| chs.iter().find(|c| c.str(C_URL) == u).cloned().unwrap();
@@ -1430,7 +1453,7 @@ mod tests {
         assert_eq!(by("/c1").int(C_PAGE), 4);
 
         let mut list = vec![];
-        incoming(&mut list, &m, None, &HashMap::new(), false).unwrap();
+        incoming(&mut list, &m, None, &HashMap::new(), false, &ident()).unwrap();
         let back = &list[0];
         assert!(back.in_library);
         assert_eq!((back.added_at, back.categories.clone()), (1234, vec![2]));
@@ -1446,7 +1469,7 @@ mod tests {
         let mut old = series();
         old.categories = vec![1];
         old.progress = Some(Progress { chapter_url: "/c3".into(), chapter_name: "".into(), page: 0, pages: 5, at: 10 });
-        let m = backup_manga(&old, None);
+        let m = backup_manga(&old, None, &ident());
         // Here it's in the library, in category 2, read further.
         let mut here = series();
         here.in_library = true;
@@ -1455,7 +1478,7 @@ mod tests {
         here.marks.insert("/c0".into(), true);
         here.bookmarks.insert("/c2".into());
         let mut list = vec![here];
-        assert_eq!(restore_series(&mut list, &[m], &HashMap::new()), 1);
+        assert_eq!(restore_series(&mut list, &[m], &HashMap::new(), &ident()), 1);
         assert!(list[0].in_library);
         assert_eq!(list[0].categories, [2, 1]);
         assert_eq!(list[0].progress.as_ref().map(|p| p.chapter_url.as_str()), Some("/c1"), "newer progress kept");
@@ -1473,10 +1496,10 @@ mod tests {
         h.set_int(H_READ_AT, 1000);
         m.push(M_HISTORY, &h);
         let mut list = vec![];
-        assert!(incoming(&mut list, &m, None, &HashMap::new(), false).is_none());
+        assert!(incoming(&mut list, &m, None, &HashMap::new(), false, &ident()).is_none());
         assert!(list.is_empty());
         let (ix, _) =
-            incoming(&mut list, &m, None, &HashMap::new(), true).expect("a restore keeps history");
+            incoming(&mut list, &m, None, &HashMap::new(), true, &ident()).expect("a restore keeps history");
         assert!(!list[ix].in_library && list[ix].progress.is_some());
     }
     #[test]
@@ -1500,7 +1523,7 @@ mod tests {
         remote.0.push((105, Val::Bytes(vec![1, 2, 3])));
 
         let mut list = vec![];
-        incoming_from(&mut list, &phone, None, &HashMap::new(), false, true).unwrap();
+        incoming_from(&mut list, &phone, None, &HashMap::new(), false, true, &ident()).unwrap();
         let s = &mut list[0];
         assert!(!dirty1(s), "just came from there");
         s.chapters = series().chapters;
@@ -1508,7 +1531,7 @@ mod tests {
         s.progress = Some(Progress { chapter_url: "/c2".into(), chapter_name: "Ch.2".into(), page: 1, pages: 10, at: 4000 });
         assert!(dirty1(s));
 
-        let (body, sent) = v1_merge(&list, &remote, 5000);
+        let (body, sent) = v1_merge(&list, &remote, 5000, &ident());
         assert_eq!(sent.len(), 1);
         assert_eq!(body.all(B_MANGA).count(), 2, "their other series stays");
         assert_eq!(body.all(105).next(), Some(&[1u8, 2, 3][..]), "unknown top-level field stays");

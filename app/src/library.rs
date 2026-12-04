@@ -151,7 +151,7 @@ impl Library {
         let dial = gpui::AppContext::new(cx, crate::dial::Dial::new);
         let subs = vec![
             cx.subscribe(&dial, |this, _, p: &crate::dial::Picked, cx| {
-                this.category = if p.0 == 0 { None } else { this.shelves.get(p.0 - 1).map(|c| c.order) };
+                this.category = if p.0 == 0 { None } else { this.shelves.get(p.0 - 1).map(|c| c.id) };
                 this.relayout = true;
                 cx.notify();
             }),
@@ -988,7 +988,7 @@ impl Render for Library {
             }).collect();
 
             self.shelves = store.categories().into_iter().filter(|c| !store.hides_category(c.order)).collect();
-            if self.category.is_some_and(|o| !self.shelves.iter().any(|c| c.order == o)) {
+            if self.category.is_some_and(|o| !self.shelves.iter().any(|c| c.id == o)) {
                 self.category = None;
             }
             if self.updates_page {
@@ -1039,7 +1039,7 @@ impl Render for Library {
         let view_key = (self.category, self.filter, self.sort);
         if self.built_view != Some(view_key) {
             let labels: Vec<String> = std::iter::once("All".to_string()).chain(self.shelves.iter().map(|c| c.name.clone())).collect();
-            let at = self.category.and_then(|o| self.shelves.iter().position(|c| c.order == o)).map_or(0, |p| p + 1);
+            let at = self.category.and_then(|o| self.shelves.iter().position(|c| c.id == o)).map_or(0, |p| p + 1);
             self.dial_labels = Some((labels, at));
             let mut shown: Vec<usize> = (0..self.library_len)
                 .filter(|&i| self.category.is_none_or(|o| self.series[i].categories.contains(&o)))
