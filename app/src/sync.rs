@@ -1281,7 +1281,7 @@ mod tests {
     #[test]
     fn a_series_moving_category_on_the_server_follows_the_servers_numbers() {
         let mut store = Store::load(std::env::temp_dir().join("nano-no-such-library.json"));
-        store.restore_categories(vec![plain("A", 0), plain("B", 1)]); // local ids 1 and 2
+        store.restore_categories(vec![plain("A", 0), plain("B", 1)]); // local orders 1 and 2
         // The server swapped them: B is 0, A is 1.
         let server = store.take_categories(vec![plain("B", 0), plain("A", 1)], false);
         let mut m = new_manga(&series());

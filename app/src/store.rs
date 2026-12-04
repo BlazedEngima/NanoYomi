@@ -1252,9 +1252,9 @@ impl Store {
         if categories.is_empty() {
             return self.categories();
         }
-        let from_backuup = self.take_categories(categories, false);
+        let from_backup = self.take_categories(categories, false);
         self.data.categories_changed = true;
-        from_backuup
+        from_backup
     }
 
     pub fn login(&self, tracker: i64) -> Option<&crate::track::Login> {
