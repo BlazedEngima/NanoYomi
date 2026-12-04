@@ -36,7 +36,7 @@ CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value);
 CREATE TABLE IF NOT EXISTS setting_items (key TEXT NOT NULL, sub TEXT NOT NULL, pos INTEGER NOT NULL, value, PRIMARY KEY (key, sub, pos)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS fonts (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS repos (pos INTEGER PRIMARY KEY, url TEXT NOT NULL, name TEXT NOT NULL, key TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS categories (pos INTEGER PRIMARY KEY, name TEXT NOT NULL, sort INTEGER NOT NULL, flags INTEGER NOT NULL, uid INTEGER NOT NULL, version INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS categories (id INTEGER PRIMARY KEY, pos INTEGER NOT NULL, name TEXT NOT NULL, sort INTEGER NOT NULL, flags INTEGER NOT NULL, uid INTEGER NOT NULL, version INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS trackers (tracker INTEGER PRIMARY KEY, access TEXT NOT NULL, refresh TEXT NOT NULL, expires INTEGER NOT NULL, user TEXT NOT NULL, user_id INTEGER NOT NULL, score_format TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS series (
     key TEXT PRIMARY KEY, pos INTEGER NOT NULL, source TEXT NOT NULL, source_name TEXT NOT NULL, manga TEXT NOT NULL,
@@ -432,9 +432,9 @@ fn write_group(tx: &Transaction, group: &str, d: &Data) -> Res<()> {
         }
         "categories" => {
             tx.execute("DELETE FROM categories", [])?;
-            let mut put = tx.prepare_cached("INSERT INTO categories(pos, name, sort, flags, uid, version) VALUES(?1, ?2, ?3, ?4, ?5, ?6)")?;
-            for (i, c) in d.categories.iter().enumerate() {
-                put.execute(params![i as i64, c.name, c.order, c.flags, c.uid, c.version])?;
+            let mut put = tx.prepare_cached("INSERT INTO categories(id, pos, name, sort, flags, uid, version) VALUES(?1, ?2, ?3, ?4, ?5, ?6)")?;
+            for c in &d.categories {
+                put.execute(params![c.id, c.order, c.name, c.flags, c.uid, c.version])?;
             }
         }
         _ => {
@@ -518,8 +518,8 @@ impl Db {
             apply_settings(&mut data, scalars, items, fonts);
             data.repos = conn.prepare("SELECT url, name, key FROM repos ORDER BY pos")?.query_map([], |r| Ok(Repo { url: r.get(0)?, name: r.get(1)?, key: r.get(2)? }))?.collect::<Result<_, _>>()?;
             data.categories = conn
-                .prepare("SELECT name, sort, flags, uid, version FROM categories ORDER BY pos")?
-                .query_map([], |r| Ok(Category { name: r.get(0)?, order: r.get(1)?, flags: r.get(2)?, uid: r.get(3)?, version: r.get(4)? }))?
+                .prepare("SELECT id, name, sort, flags, uid, version FROM categories ORDER BY pos")?
+                .query_map([], |r| Ok(Category { id: r.get(0)?, name: r.get(1)?, order: r.get(2)?, flags: r.get(3)?, uid: r.get(4)?, version: r.get(5)? }))?
                 .collect::<Result<_, _>>()?;
             for row in conn.prepare("SELECT tracker, access, refresh, expires, user, user_id, score_format FROM trackers")?.query_map([], |r| {
                 Ok((r.get::<_, i64>(0)?, Login { access: r.get(1)?, refresh: r.get(2)?, expires: r.get(3)?, user: r.get(4)?, user_id: r.get(5)?, score_format: r.get(6)? }))
@@ -827,7 +827,7 @@ mod tests {
             },
             sync: Config { host: "http://sync".into(), key: "k".into(), device_id: "d".into(), cursor: 15, v1_etag: "e".into() },
             repos: vec![Repo { url: "https://r.example/index.json".into(), name: "R".into(), key: "ab".repeat(32) }],
-            categories: vec![Category { name: "Reading".into(), order: 1, flags: 2, uid: 3, version: 4 }],
+            categories: vec![Category { id: 9, name: "Reading".into(), order: 0, flags: 2, uid: 3, version: 4 }],
             categories_changed: true,
             deleted_categories: vec!["Old".into(), "Older".into()],
             trackers: [(1, Login { access: "a".into(), refresh: "r".into(), expires: 16, user: "u".into(), user_id: 17, score_format: "POINT_100".into() })].into(),

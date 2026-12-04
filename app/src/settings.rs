@@ -323,8 +323,19 @@ impl Render for Settings {
             .child(div().flex_none().flex().gap(u(6.)).children(caps))
             .child(clear_pages);
         let categories = self.store.read(cx).categories();
-        let category_rows = categories.into_iter().map(|c| {
-            let order = c.order;
+        let last = categories.len().saturating_sub(1);
+        let category_rows = categories.into_iter().enumerate().map(|(i, c)| {
+            let id = c.id;
+            let step = |tag: &'static str, label: &'static str, to: usize, enabled: bool| {
+                small_button((tag, id as usize), label, false)
+                    .when(!enabled, |d| d.opacity(0.3))
+                    .when(enabled, |d| {
+                        d.on_click(cx.listener(move |this, _, _, cx| {
+                            this.store.update(cx, |s, cx| s.move_category(id, to, cx));
+                            crate::sync::run(this.store.clone(), cx);
+                        }))
+                    })
+            };
             div()
                 .py(u(10.))
                 .flex()
@@ -333,8 +344,10 @@ impl Render for Settings {
                 .border_b_1()
                 .border_color(rgb(RULE))
                 .child(div().flex_1().min_w_0().truncate().child(c.name.clone()))
-                .child(small_button(("delete-category", order as usize), "Delete", false).on_click(cx.listener(move |this, _, _, cx| {
-                    this.store.update(cx, |s, cx| s.remove_category(order, cx));
+                .child(step("cat-up", "↑", i.saturating_sub(1), i > 0))
+                .child(step("cat-down", "↓", i + 1, i < last))
+                .child(small_button(("delete-category", id as usize), "Delete", false).on_click(cx.listener(move |this, _, _, cx| {
+                    this.store.update(cx, |s, cx| s.remove_category(id, cx));
                     crate::sync::run(this.store.clone(), cx);
                 })))
         });
@@ -460,12 +473,12 @@ impl Render for Settings {
         let category_rows: Vec<_> = cat_list
             .iter()
             .map(|c| {
-                let (order, on, store) = (c.order, marked.contains(&c.order), self.store.clone());
-                small_button(("nsfw-category", order as usize), c.name.clone(), on).when(on, |d| d.border_color(rgb(crate::ACCENT))).on_click(move |_, _, cx| {
+                let (id, on, store) = (c.id, marked.contains(&c.id), self.store.clone());
+                small_button(("nsfw-category", id as usize), c.name.clone(), on).when(on, |d| d.border_color(rgb(crate::ACCENT))).on_click(move |_, _, cx| {
                     store.update(cx, |s, cx| {
-                        s.edit_prefs(cx, |p| match p.nsfw_categories.iter().position(|o| *o == order) {
+                        s.edit_prefs(cx, |p| match p.nsfw_categories.iter().position(|o| *o == id) {
                             Some(i) => _ = p.nsfw_categories.remove(i),
-                            None => p.nsfw_categories.push(order),
+                            None => p.nsfw_categories.push(id),
                         })
                     })
                 })
