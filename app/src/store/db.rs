@@ -923,6 +923,35 @@ mod tests {
         assert!(!d.join("library.db.bak.new").exists());
     }
 
+    #[test]
+    fn a_database_with_the_old_categories_table_is_converted() {
+        let path = dir("legacy-cats").join("library.db");
+        Db::new(path.clone()).save(full()).unwrap();
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "DROP TABLE categories;
+                CREATE TABLE categories (pos INTEGER PRIMARY KEY, name TEXT NOT NULL, sort INTEGER NOT NULL, flags INTEGER NOT NULL, uid INTEGER NOT NULL, version INTEGER NOT NULL);
+                INSERT INTO categories VALUES (0, 'Reading', 0, 2, 3, 4), (1, 'Plan', 1, 0, 5, 1);",
+            )
+            .unwrap();
+        }
+        let back = Db::new(path).load().unwrap().unwrap();
+        let got: Vec<(i64, &str, i64)> = back.categories.iter().map(|c| (c.id, c.name.as_str(), c.order)).collect();
+        assert_eq!(got, [(1, "Reading", 0), (2, "Plan", 1)], "unique ids, and the old orders kept for Store::load to migrate");
+    }
+
+    #[test]
+    fn category_ids_and_orders_must_be_unique() {
+        let dup = |id, order| Category { id, name: "Dup".into(), order, flags: 0, uid: 1, version: 1 };
+        let mut same_order = full();
+        same_order.categories.push(dup(77, same_order.categories[0].order));
+        assert!(Db::new(dir("unique-order").join("library.db")).save(same_order).is_err());
+        let mut same_id = full();
+        same_id.categories.push(dup(same_id.categories[0].id, 40));
+        assert!(Db::new(dir("unique-id").join("library.db")).save(same_id).is_err());
+    }
+
     /// A real layout 2 file, kept so a change to the tables that forgets its upgrade step fails here instead of for people who already have one.
     fn layout_2() -> PathBuf {
         let copy = dir("layout2").join("library.db");

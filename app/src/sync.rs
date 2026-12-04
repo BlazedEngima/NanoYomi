@@ -1274,6 +1274,84 @@ mod tests {
         s
     }
 
+    fn plain(name: &str, order: i64) -> Category {
+        Category { id: crate::store::NO_ID, name: name.into(), order, flags: 0, uid: 0, version: 1 }
+    }
+
+    #[test]
+    fn a_series_moving_category_on_the_server_follows_the_servers_numbers() {
+        let mut store = Store::load(std::env::temp_dir().join("nano-no-such-library.json"));
+        store.restore_categories(vec![plain("A", 0), plain("B", 1)]); // local ids 1 and 2
+        // The server swapped them: B is 0, A is 1.
+        let server = store.take_categories(vec![plain("B", 0), plain("A", 1)], false);
+        let mut m = new_manga(&series());
+        m.0.push((M_CATEGORIES, Val::Varint(1))); // on the server it's in A
+        let mut list = vec![];
+        incoming(&mut list, &m, None, &HashMap::new(), false, &server).unwrap();
+        assert_eq!(list[0].categories, [1], "A's id, whichever number it has now");
+        assert!(!dirty(&list[0]), "nothing to echo back");
+
+        // Another device moves it to B.
+        let mut moved = new_manga(&series());
+        moved.0.push((M_CATEGORIES, Val::Varint(0)));
+        incoming(&mut list, &moved, None, &HashMap::new(), false, &server).unwrap();
+        assert_eq!(list[0].categories, [2]);
+    }
+
+    #[test]
+    fn the_servers_numbering_is_used_even_when_it_has_gaps() {
+        let mut store = Store::load(std::env::temp_dir().join("nano-no-such-library.json"));
+        // Nano will close the gap afterwards, but the series in this reply still say 2.
+        let server = store.take_categories(vec![plain("A", 0), plain("B", 2)], false);
+        let mut m = new_manga(&series());
+        m.0.push((M_CATEGORIES, Val::Varint(2)));
+        let mut list = vec![];
+        incoming(&mut list, &m, None, &HashMap::new(), false, &server).unwrap();
+        assert_eq!(list[0].categories, [2], "B");
+    }
+
+    #[test]
+    fn reordering_renumbers_the_wire_but_not_the_series() {
+        let cat = |id, order| Category { id, name: format!("c{id}"), order, flags: 0, uid: id, version: 1 };
+        let (before, after) = (vec![cat(1, 0), cat(2, 1)], vec![cat(1, 1), cat(2, 0)]);
+        let mut s = series();
+        s.in_library = true;
+        s.categories = vec![2];
+        assert_eq!(outgoing(&s, None, 1000, &before).0.ints(M_CATEGORIES), [1]);
+        let (out, _) = outgoing(&s, None, 1000, &after);
+        assert_eq!(out.ints(M_CATEGORIES), [0], "the wire number follows the new order");
+        let mut list = vec![];
+        incoming(&mut list, &out, None, &HashMap::new(), false, &after).unwrap();
+        assert_eq!(list[0].categories, [2], "and comes back as the same id");
+    }
+
+    #[test]
+    fn unknown_wire_numbers_are_dropped_not_kept_dangling() {
+        let known = vec![Category { id: 1, name: "c1".into(), order: 0, flags: 0, uid: 1, version: 1 }];
+        let mut m = new_manga(&series());
+        m.0.push((M_CATEGORIES, Val::Varint(0)));
+        m.0.push((M_CATEGORIES, Val::Varint(9)));
+        let mut list = vec![];
+        incoming(&mut list, &m, None, &HashMap::new(), false, &known).unwrap();
+        assert_eq!(list[0].categories, [1]);
+    }
+
+    #[test]
+    fn backups_write_orders_and_restore_reads_them_back_as_ids() {
+        let map = vec![
+            Category { id: 7, name: "a".into(), order: 0, flags: 0, uid: 7, version: 1 },
+            Category { id: 8, name: "b".into(), order: 1, flags: 0, uid: 8, version: 1 },
+        ];
+        let mut s = series();
+        s.in_library = true;
+        s.categories = vec![8];
+        let m = backup_manga(&s, None, &map);
+        assert_eq!(m.ints(M_CATEGORIES), [1], "Mihon sees the order, as in your backup file");
+        let mut list = vec![];
+        restore_series(&mut list, &[m], &HashMap::new(), &map);
+        assert_eq!(list[0].categories, [8]);
+    }
+
     #[test]
     fn the_old_file_does_not_undo_a_removal_the_new_sync_already_took() {
         let mut s = series();
